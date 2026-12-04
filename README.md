@@ -2,7 +2,7 @@
 
 A small **WYSIWYG** editor for Linux Magazine article files (plain ISO Latin 1text with `@L:`, `@ZT:`, `@KT:` ... paragraph tags and `<I>`, `<B>`, `<C>`,`<U>` inline tags).
 
-![Screenshot](/home/fld/work/p/linman-editor/teaser.png)
+![Screenshot](teaser.png)
 
 ## Build and run
 
