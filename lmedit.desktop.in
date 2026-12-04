@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=lmedit
+GenericName=Linux Magazine article editor
+Comment=Edit Linux Magazine article files (@XX: tagged text)
+Exec=@BIN@ %f
+Icon=lmedit
+Terminal=false
+Categories=Office;WordProcessor;TextEditor;
+MimeType=text/plain;
+StartupWMClass=lmedit
