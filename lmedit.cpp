@@ -351,6 +351,11 @@ static std::string filePath;
 static std::string message; static Uint32 messageTime = 0;
 static int pendingStyle = -1; static Pos pendingPos;
 
+// Find bar, docked above the status bar while it is open.
+static bool findOn = false;
+static const int FB_H = 36;
+static int botH() { return SB_H + (findOn ? FB_H : 0); }
+
 static void setMsg(const std::string& m) { message = m; messageTime = SDL_GetTicks(); }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +426,9 @@ static int adv(int fid, char32_t c) {
     return a;
 }
 
-struct GTex { SDL_Texture* t = nullptr; int w = 0, h = 0; };
+// ox: SDL_ttf crops a glyph's surface at its leftmost ink, so a glyph that
+// reaches left of its origin (italic f, p, j...) has to be drawn that far left.
+struct GTex { SDL_Texture* t = nullptr; int w = 0, h = 0, ox = 0; };
 static std::unordered_map<uint64_t, GTex> glyphC;
 static void drawGlyph(int fid, char32_t c, int x, int y, SDL_Color col) {
     if (c == U' ' || c == U'\t' || c == U'\n' || c == 0xA0) return;
@@ -436,13 +443,15 @@ static void drawGlyph(int fid, char32_t c, int x, int y, SDL_Color col) {
             g.t = SDL_CreateTextureFromSurface(ren, s);
             g.w = s->w; g.h = s->h;
             SDL_FreeSurface(s);
+            int minx, maxx, miny, maxy, a;
+            if (TTF_GlyphMetrics32(f, cc, &minx, &maxx, &miny, &maxy, &a) == 0) g.ox = std::min(0, minx);
         }
         it = glyphC.emplace(k, g).first;
     }
     if (!it->second.t) return;
     SDL_SetTextureColorMod(it->second.t, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(it->second.t, col.a);
-    SDL_Rect d{x, y, it->second.w, it->second.h};
+    SDL_Rect d{x + it->second.ox, y, it->second.w, it->second.h};
     SDL_RenderCopy(ren, it->second.t, nullptr, &d);
 }
 
@@ -657,7 +666,7 @@ static void layoutAll() {
     layoutDirty = false;
 }
 
-static int viewH() { return winH - tbH - SB_H; }
+static int viewH() { return winH - tbH - botH(); }
 static void clampScroll() {
     int maxS = std::max(0, docH - viewH());
     scrollY = std::max(0, std::min(scrollY, maxS));
@@ -1337,6 +1346,212 @@ static int wordCount() {
 }
 
 // ---------------------------------------------------------------------------
+// Find and replace
+
+static int findFocus = 0;               // 0 the document, 1 the find field, 2 the replace field
+static u32 fField[3];                   // [1] find text, [2] replacement
+static int fCaret[3];
+static bool fAll[3];                    // whole field selected: typing replaces it
+static bool findCase = false, findWord = false;
+
+static char32_t foldCase(char32_t c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7)) return c + 32;
+    return c;
+}
+static bool searchable(const Block& b) { return BI[b.type].hasText && b.type != B_IMAGE; }
+static bool wordChar(char32_t c) { return isAlpha(c) || isDigit(c) || c == U'_'; }
+static u32 findNeedle() { return toLatin1Safe(fField[1]); }
+
+static bool matchAt(const Text& t, int i, const u32& nd) {
+    int n = (int)nd.size();
+    if (n == 0 || i + n > (int)t.size()) return false;
+    for (int k = 0; k < n; k++) {
+        char32_t a = t[i + k].c, b = nd[k];
+        if (findCase ? a != b : foldCase(a) != foldCase(b)) return false;
+    }
+    if (findWord) {
+        if (i > 0 && wordChar(t[i - 1].c) && wordChar(nd[0])) return false;
+        if (i + n < (int)t.size() && wordChar(t[i + n].c) && wordChar(nd[n - 1])) return false;
+    }
+    return true;
+}
+
+// All matches in document order, as start positions; matches don't overlap.
+static std::vector<Pos> findAll() {
+    std::vector<Pos> v;
+    u32 nd = findNeedle();
+    if (nd.empty()) return v;
+    for (int b = 0; b < (int)doc.size(); b++) {
+        if (!searchable(doc[b])) continue;
+        const Text& t = doc[b].text;
+        for (int i = 0; i + (int)nd.size() <= (int)t.size(); i++)
+            if (matchAt(t, i, nd)) { v.push_back({b, i}); i += (int)nd.size() - 1; }
+    }
+    return v;
+}
+
+// Index of the match that is the current selection, or -1.
+static int currentMatch(const std::vector<Pos>& m) {
+    if (cur == anc) return -1;
+    Pos s = lessPos(cur, anc) ? cur : anc, e = lessPos(cur, anc) ? anc : cur;
+    int n = (int)findNeedle().size();
+    if (s.b != e.b || e.i - s.i != n) return -1;
+    for (int k = 0; k < (int)m.size(); k++) if (m[k] == s) return k;
+    return -1;
+}
+
+static void selectMatch(Pos p) {
+    anc = p;
+    cur = {p.b, p.i + (int)findNeedle().size()};
+    stickyX = -1; lastEdit = EK_NONE; pendingStyle = -1;
+    ensureVisible();
+}
+
+// Select the next (dir 1) or previous (dir -1) match. With fromStart the
+// search starts at the selection's start, so the selection itself can match
+// (used while typing in the find field).
+static bool findStep(int dir, bool fromStart = false) {
+    if (findNeedle().empty()) return false;
+    if (layoutDirty) layoutAll();
+    std::vector<Pos> m = findAll();
+    if (m.empty()) { setMsg("Not found: " + toUtf8(fField[1])); return false; }
+    Pos s = lessPos(cur, anc) ? cur : anc, e = lessPos(cur, anc) ? anc : cur;
+    int pick = -1;
+    if (dir > 0) {
+        Pos from = fromStart ? s : (cur == anc ? cur : (currentMatch(m) >= 0 ? Pos{s.b, s.i + 1} : e));
+        for (int k = 0; k < (int)m.size(); k++) if (!lessPos(m[k], from)) { pick = k; break; }
+        if (pick < 0) { pick = 0; setMsg("Search wrapped to the beginning"); }
+    } else {
+        for (int k = (int)m.size() - 1; k >= 0; k--) if (lessPos(m[k], s)) { pick = k; break; }
+        if (pick < 0) { pick = (int)m.size() - 1; setMsg("Search wrapped to the end"); }
+    }
+    selectMatch(m[pick]);
+    return true;
+}
+
+static Text replacementFor(const Block& b, int at) {
+    uint8_t st = BI[b.type].markup && at < (int)b.text.size() ? b.text[at].s : 0;
+    Text r = textOf(toLatin1Safe(fField[2]), st);
+    sanitizeFor(b.type, r);
+    return r;
+}
+
+static void replaceOne() {
+    if (findNeedle().empty()) return;
+    if (layoutDirty) layoutAll();
+    std::vector<Pos> m = findAll();
+    int k = currentMatch(m);
+    if (k < 0) { findStep(1); return; }   // first show what would be replaced
+    Pos p = m[k];
+    Block& B = doc[p.b];
+    Text r = replacementFor(B, p.i);
+    pushUndo(EK_OTHER);
+    B.text.erase(B.text.begin() + p.i, B.text.begin() + p.i + (int)findNeedle().size());
+    B.text.insert(B.text.begin() + p.i, r.begin(), r.end());
+    changed();
+    layoutAll();
+    cur = anc = {p.b, p.i + (int)r.size()};
+    if (!findStep(1, true)) ensureVisible();
+}
+
+static void replaceAll() {
+    std::vector<Pos> m = findAll();
+    if (m.empty()) { setMsg("Not found: " + toUtf8(fField[1])); return; }
+    pushUndo(EK_OTHER);
+    int n = (int)findNeedle().size();
+    for (int k = (int)m.size() - 1; k >= 0; k--) {   // back to front keeps earlier positions valid
+        Block& B = doc[m[k].b];
+        Text r = replacementFor(B, m[k].i);
+        B.text.erase(B.text.begin() + m[k].i, B.text.begin() + m[k].i + n);
+        B.text.insert(B.text.begin() + m[k].i, r.begin(), r.end());
+    }
+    changed();
+    layoutAll();
+    anc = cur = lessPos(cur, anc) ? cur : anc;
+    clampCursor();
+    ensureVisible();
+    setMsg("Replaced " + std::to_string(m.size()) + (m.size() == 1 ? " occurrence" : " occurrences"));
+}
+
+// Ctrl+F (field 1) or Ctrl+H (field 2): open the bar; a selection inside one
+// paragraph becomes the text to find.
+static void openFind(int field) {
+    if (findFocus == 0 && cur != anc) {
+        Pos s = lessPos(cur, anc) ? cur : anc, e = lessPos(cur, anc) ? anc : cur;
+        if (s.b == e.b) {
+            u32 t;
+            for (int i = s.i; i < e.i; i++) t += doc[s.b].text[i].c;
+            if (t.find(U'\n') == u32::npos) fField[1] = t;
+        }
+    }
+    findOn = true;
+    findFocus = field;
+    for (int f = 1; f <= 2; f++) { fCaret[f] = (int)fField[f].size(); fAll[f] = !fField[f].empty(); }
+    layoutDirty = true;
+}
+
+static void closeFind() { findOn = false; findFocus = 0; layoutDirty = true; }
+
+static void fieldInsert(const u32& in) {
+    u32& t = fField[findFocus];
+    int& c = fCaret[findFocus];
+    if (fAll[findFocus]) { t.clear(); c = 0; fAll[findFocus] = false; }
+    u32 s;
+    for (char32_t ch : in) if (ch != U'\n' && ch != U'\r') s += ch == U'\t' ? U' ' : ch;
+    t.insert(c, s);
+    c += (int)s.size();
+    if (findFocus == 1) findStep(1, true);
+}
+
+// Keys while a find bar field has the focus; false = not handled here.
+static bool fieldKey(SDL_Keycode k, bool ctrl, bool shift) {
+    u32& t = fField[findFocus];
+    int& c = fCaret[findFocus];
+    c = std::max(0, std::min(c, (int)t.size()));
+    bool edited = false;
+    switch (k) {
+        case SDLK_ESCAPE: closeFind(); return true;
+        case SDLK_TAB: findFocus = findFocus == 1 ? 2 : 1; fAll[findFocus] = !fField[findFocus].empty(); return true;
+        case SDLK_RETURN: case SDLK_KP_ENTER:
+            if (findFocus == 2 && ctrl) replaceAll();
+            else if (findFocus == 2 && !shift) replaceOne();
+            else findStep(shift ? -1 : 1);
+            return true;
+        case SDLK_UP: findStep(-1); return true;
+        case SDLK_DOWN: findStep(1); return true;
+        case SDLK_LEFT: if (fAll[findFocus]) c = 0; else if (c > 0) c--; fAll[findFocus] = false; return true;
+        case SDLK_RIGHT: if (fAll[findFocus]) c = (int)t.size(); else if (c < (int)t.size()) c++; fAll[findFocus] = false; return true;
+        case SDLK_HOME: c = 0; fAll[findFocus] = false; return true;
+        case SDLK_END: c = (int)t.size(); fAll[findFocus] = false; return true;
+        case SDLK_BACKSPACE:
+            if (fAll[findFocus]) { t.clear(); c = 0; }
+            else if (ctrl) { t.erase(0, c); c = 0; }
+            else if (c > 0) { t.erase(c - 1, 1); c--; }
+            fAll[findFocus] = false; edited = true; break;
+        case SDLK_DELETE:
+            if (fAll[findFocus]) { t.clear(); c = 0; }
+            else if (c < (int)t.size()) t.erase(c, 1);
+            fAll[findFocus] = false; edited = true; break;
+        default:
+            if (!ctrl) return SDLK_SPACE <= k && k < 127;   // printable keys arrive as text input
+            if (k == SDLK_a) { fAll[findFocus] = !t.empty(); return true; }
+            if (k == SDLK_u) { t.clear(); c = 0; fAll[findFocus] = false; edited = true; break; }
+            if (k == SDLK_v) {
+                if (char* clip = SDL_GetClipboardText()) { fieldInsert(fromUtf8Loose(clip)); SDL_free(clip); }
+                return true;
+            }
+            if (k == SDLK_c && fAll[findFocus]) { SDL_SetClipboardText(toUtf8(t).c_str()); return true; }
+            if (k == SDLK_x) {   // never cut from the article while typing here
+                if (fAll[findFocus]) { SDL_SetClipboardText(toUtf8(t).c_str()); t.clear(); c = 0; fAll[findFocus] = false; edited = true; break; }
+                return true;
+            }
+            return false;
+    }
+    if (edited && findFocus == 1 && !t.empty()) findStep(1, true);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Files
 
 static void newTemplate() {
@@ -1512,7 +1727,7 @@ enum Cmd {
     CMD_BOLD, CMD_ITALIC, CMD_CODE, CMD_URL,
     CMD_P_BODY, CMD_P_SUB, CMD_P_TITLE, CMD_P_TEASER, CMD_P_TOPIC, CMD_P_AUTHOR, CMD_P_CAPTION, CMD_P_LISTING, CMD_P_TABLE,
     CMD_INS_FIG, CMD_INS_LBOX, CMD_INS_BOX, CMD_INS_TABLE, CMD_INS_INFO, CMD_INS_AUTHOR,
-    CMD_RENUMBER, CMD_HELP, CMD_SEP, CMD_STYLE, CMD_MAP
+    CMD_RENUMBER, CMD_HELP, CMD_SEP, CMD_STYLE, CMD_MAP, CMD_FIND
 };
 
 // Toolbar: standard freedesktop icon names (first one found wins), a text
@@ -1530,6 +1745,7 @@ static const TbDef TB[] = {
     {CMD_CUT,    "edit-cut",                          "Cut",   "Cut  (Ctrl+X)"},
     {CMD_COPY,   "edit-copy",                         "Copy",  "Copy  (Ctrl+C)"},
     {CMD_PASTE,  "edit-paste",                        "Paste", "Paste  (Ctrl+V); text with @XX: tags is pasted as formatted paragraphs"},
+    {CMD_FIND,   "edit-find-replace|edit-find",       "Find",  "Find and replace  (Ctrl+F, Ctrl+H)"},
     {CMD_SEP, "", "", ""},
     {CMD_STYLE,  "",                                  "",      "Paragraph style  (Ctrl+0 ... Ctrl+8)"},
     {CMD_SEP, "", "", ""},
@@ -1765,6 +1981,7 @@ static void runCommand(Cmd c) {
         case CMD_RENUMBER: renumber(); break;
         case CMD_HELP: showHelp = !showHelp; break;
         case CMD_MAP: mapOn = !mapOn; layoutDirty = true; layoutAll(); break;
+        case CMD_FIND: if (findOn && findFocus) closeFind(); else openFind(1); break;
         default: break;
     }
     updateTitle();
@@ -1789,6 +2006,9 @@ static void drawDocument() {
 
     Pos s = lessPos(cur, anc) ? cur : anc, e = lessPos(cur, anc) ? anc : cur;
     bool sel = cur != anc;
+    std::vector<Pos> fm;
+    if (findOn) fm = findAll();
+    int fmLen = (int)findNeedle().size();
     int gfont = getFont(SANS, 0, 11);
 
     for (size_t k = 0; k < doc.size(); k++) {
@@ -1811,6 +2031,13 @@ static void drawDocument() {
         // Tag in the left margin
         u32 tag = U("@" + tagOf(B, ctx) + ":");
         drawStr(gfont, tag, colX - sp(36) - 8 - strW(gfont, tag), toScreenY(L.top), COL_GUTTER);
+
+        // Find matches
+        for (auto it = std::lower_bound(fm.begin(), fm.end(), Pos{(int)k, 0}, lessPos); it != fm.end() && it->b == (int)k; ++it)
+            for (const Line& ln : L.lines) {
+                int ls = std::max(it->i, ln.start), le = std::min(it->i + fmLen, ln.end);
+                if (ls < le) fillRect(L.x0 + L.x[ls], toScreenY(L.top + ln.y), L.x[le] - L.x[ls], L.lineH, SDL_Color{255, 226, 110, 255});
+            }
 
         // Selection
         if (sel && (int)k >= s.b && (int)k <= e.b) {
@@ -1875,12 +2102,12 @@ static void drawDocument() {
     }
 
     // Caret
-    if (!promptOn) {
+    if (!promptOn && !(findOn && findFocus)) {
         Lay& L = lay[cur.b];
         int k = lineOf(cur.b, cur.i);
         int x = L.x0 + L.x[std::min(cur.i, (int)L.x.size() - 1)];
         int y = toScreenY(L.top + L.lines[k].y);
-        if (y + L.lineH > tbH && y < winH - SB_H) fillRect(x - 1, y, 2, L.lineH, SDL_Color{0, 0, 0, 255});
+        if (y + L.lineH > tbH && y < winH - botH()) fillRect(x - 1, y, 2, L.lineH, SDL_Color{0, 0, 0, 255});
     }
 }
 
@@ -1933,7 +2160,7 @@ static void drawToolbar() {
         bool enabled = cmdEnabled(d.cmd);
         bool active = (d.cmd == CMD_BOLD && (st & S_BOLD)) || (d.cmd == CMD_ITALIC && (st & S_ITALIC)) ||
                       (d.cmd == CMD_CODE && (st & S_CODE)) || (d.cmd == CMD_URL && (st & S_URL)) ||
-                      (d.cmd == CMD_HELP && showHelp) || (d.cmd == CMD_MAP && mapOn);
+                      (d.cmd == CMD_HELP && showHelp) || (d.cmd == CMD_MAP && mapOn) || (d.cmd == CMD_FIND && findOn);
         if (active) {
             fillRect(r.x, r.y, r.w, r.h, SDL_Color{205, 226, 244, 255});
             drawRect(r.x, r.y, r.w, r.h, SDL_Color{120, 170, 215, 255});
@@ -1997,6 +2224,169 @@ static void drawTooltip() {
     drawStr(f, tip, tx + 7, ty + (h - TTF_FontHeight(fontList[f])) / 2, SDL_Color{35, 38, 41, 255});
 }
 
+// Find bar: [find field] [prev] [next] [Aa] [Word]   [replace field] [Replace] [Replace all]   count   [x]
+enum { FB_FIND, FB_PREV, FB_NEXT, FB_CASE, FB_WORD, FB_REPL, FB_ONE, FB_ALL, FB_CLOSE, FB_N };
+static const char* FB_TIP[FB_N] = {
+    "Text to find  (Ctrl+F)", "Previous match  (Shift+Enter, Shift+F3)", "Next match  (Enter, F3)",
+    "Match upper and lower case exactly", "Whole words only", "Replace with  (Ctrl+H)",
+    "Replace this match and go to the next  (Enter in the replace field)",
+    "Replace every match in the article  (Ctrl+Enter in the replace field)", "Close  (Esc)"};
+static int findHover = -1;
+static Uint32 findHoverSince = 0;
+
+static void findBarRects(SDL_Rect r[FB_N]) {
+    int y = winH - botH() + 5, h = FB_H - 10;
+    int f = uiFont();
+    int wOne = strW(f, U"Replace") + 20, wAll = strW(f, U"Replace all") + 20, wTog = strW(f, U"Word") + 16;
+    int fixed = 10 + 3 * 2 + 28 * 2 + wTog * 2 + 24 + 4 + wOne + wAll + 100 + 30;
+    int fw = std::max(110, std::min(300, (winW - fixed) / 2));
+    int x = 10;
+    r[FB_FIND] = {x, y, fw, h}; x += fw + 4;
+    r[FB_PREV] = {x, y, 28, h}; x += 30;
+    r[FB_NEXT] = {x, y, 28, h}; x += 34;
+    r[FB_CASE] = {x, y, wTog, h}; x += wTog + 2;
+    r[FB_WORD] = {x, y, wTog, h}; x += wTog + 24;
+    r[FB_REPL] = {x, y, fw, h}; x += fw + 4;
+    r[FB_ONE] = {x, y, wOne, h}; x += wOne + 2;
+    r[FB_ALL] = {x, y, wAll, h};
+    r[FB_CLOSE] = {winW - 34, y, 26, h};
+}
+
+static int findBarHit(int x, int y) {
+    if (!findOn) return -1;
+    SDL_Rect r[FB_N];
+    findBarRects(r);
+    SDL_Point p{x, y};
+    for (int k = 0; k < FB_N; k++) if (SDL_PointInRect(&p, &r[k])) return k;
+    return -1;
+}
+
+static int fieldScroll(int fid, int field, int w) {
+    int cx = strW(fid, fField[field].substr(0, fCaret[field]));
+    return std::max(0, cx - (w - 14));
+}
+
+// Caret position for a click at x inside a field.
+static void fieldClick(int field, int x) {
+    SDL_Rect r[FB_N];
+    findBarRects(r);
+    SDL_Rect fr = r[field == 1 ? FB_FIND : FB_REPL];
+    int f = uiFont();
+    int ox = fr.x + 6 - (findFocus == field ? fieldScroll(f, field, fr.w) : 0);
+    const u32& t = fField[field];
+    int best = 0, bd = INT_MAX, px = ox;
+    for (int i = 0; i <= (int)t.size(); i++) {
+        if (std::abs(px - x) < bd) { bd = std::abs(px - x); best = i; }
+        if (i < (int)t.size()) px += adv(f, t[i]);
+    }
+    findFocus = field; fCaret[field] = best; fAll[field] = false;
+}
+
+static void drawFindBar() {
+    if (!findOn) return;
+    int top = winH - botH();
+    fillRect(0, top, winW, FB_H, SDL_Color{239, 240, 241, 255});
+    fillRect(0, top, winW, 1, SDL_Color{188, 192, 198, 255});
+    SDL_Rect r[FB_N];
+    findBarRects(r);
+    int f = uiFont(), fb = uiFont(2);
+    int th = TTF_FontHeight(fontList[f]);
+    std::vector<Pos> m = findAll();
+    bool none = !findNeedle().empty() && m.empty();
+
+    for (int field = 1; field <= 2; field++) {
+        SDL_Rect fr = r[field == 1 ? FB_FIND : FB_REPL];
+        bool foc = findFocus == field;
+        fillRect(fr.x, fr.y, fr.w, fr.h, field == 1 && none ? SDL_Color{255, 232, 232, 255} : SDL_Color{255, 255, 255, 255});
+        drawRect(fr.x, fr.y, fr.w, fr.h, foc ? SDL_Color{61, 174, 233, 255} : SDL_Color{178, 182, 188, 255});
+        int ty = fr.y + (fr.h - th) / 2;
+        const u32& t = fField[field];
+        if (t.empty()) {
+            drawStr(f, field == 1 ? U"Find" : U"Replace with", fr.x + 6, ty, COL_HINT);
+            if (foc) fillRect(fr.x + 6, fr.y + 4, 1, fr.h - 8, SDL_Color{0, 0, 0, 255});
+            continue;
+        }
+        SDL_Rect clip{fr.x + 2, fr.y + 1, fr.w - 4, fr.h - 2};
+        SDL_RenderSetClipRect(ren, &clip);
+        int ox = fr.x + 6 - (foc ? fieldScroll(f, field, fr.w) : 0);
+        if (foc && fAll[field]) fillRect(ox, fr.y + 4, strW(f, t), fr.h - 8, COL_SEL);
+        drawStr(f, t, ox, ty, SDL_Color{30, 30, 30, 255});
+        if (foc && !fAll[field]) fillRect(ox + strW(f, t.substr(0, fCaret[field])), fr.y + 4, 1, fr.h - 8, SDL_Color{0, 0, 0, 255});
+        SDL_RenderSetClipRect(ren, nullptr);
+    }
+
+    static const char* icons[FB_N] = {"", "go-up|go-previous", "go-down|go-next", "", "", "", "", "", "window-close|dialog-close|edit-delete"};
+    static const char* labels[FB_N] = {"", "<", ">", "Aa", "Word", "", "Replace", "Replace all", "x"};
+    for (int k = 0; k < FB_N; k++) {
+        if (k == FB_FIND || k == FB_REPL) continue;
+        bool active = (k == FB_CASE && findCase) || (k == FB_WORD && findWord);
+        bool enabled = !((k == FB_PREV || k == FB_NEXT || k == FB_ONE || k == FB_ALL) && m.empty());
+        bool button = k == FB_ONE || k == FB_ALL;
+        if (active) {
+            fillRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{205, 226, 244, 255});
+            drawRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{120, 170, 215, 255});
+        } else if (k == findHover && enabled) {
+            fillRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{226, 234, 242, 255});
+            drawRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{170, 190, 210, 255});
+        } else if (button) {
+            fillRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{250, 250, 250, 255});
+            drawRect(r[k].x, r[k].y, r[k].w, r[k].h, SDL_Color{190, 194, 200, 255});
+        }
+        Icon* ic = *icons[k] ? getIcon(icons[k]) : nullptr;
+        if (ic) {
+            int iw = std::min(18, ic->w), ih = std::min(18, ic->h);
+            SDL_SetTextureAlphaMod(ic->t, enabled ? 255 : 80);
+            SDL_Rect d{r[k].x + (r[k].w - iw) / 2, r[k].y + (r[k].h - ih) / 2, iw, ih};
+            SDL_RenderCopy(ren, ic->t, nullptr, &d);
+        } else {
+            int fid = k == FB_CASE || k == FB_WORD ? fb : f;
+            u32 lab = U(labels[k]);
+            drawStr(fid, lab, r[k].x + (r[k].w - strW(fid, lab)) / 2, r[k].y + (r[k].h - th) / 2,
+                    enabled ? SDL_Color{30, 30, 30, 255} : SDL_Color{160, 160, 160, 255});
+        }
+    }
+
+    std::string count;
+    if (!findNeedle().empty()) {
+        int k = currentMatch(m);
+        if (m.empty()) count = "No matches";
+        else if (k >= 0) count = std::to_string(k + 1) + " of " + std::to_string(m.size());
+        else count = std::to_string(m.size()) + (m.size() == 1 ? " match" : " matches");
+    }
+    int cx = r[FB_ALL].x + r[FB_ALL].w + 14;
+    if (cx + strW(f, U(count)) < r[FB_CLOSE].x - 6)
+        drawStr(f, U(count), cx, r[FB_ALL].y + (r[FB_ALL].h - th) / 2, none ? SDL_Color{190, 40, 40, 255} : SDL_Color{80, 86, 94, 255});
+}
+
+static void drawFindTip() {
+    if (findHover < 0 || SDL_GetTicks() - findHoverSince < 500) return;
+    SDL_Rect r[FB_N];
+    findBarRects(r);
+    int f = uiFont();
+    u32 tip = U(FB_TIP[findHover]);
+    int w = strW(f, tip) + 14, h = 24;
+    int tx = std::max(4, std::min(r[findHover].x, winW - w - 4)), ty = r[findHover].y - h - 8;
+    fillRect(tx + 2, ty + 2, w, h, SDL_Color{0, 0, 0, 45});
+    fillRect(tx, ty, w, h, SDL_Color{255, 255, 255, 255});
+    drawRect(tx, ty, w, h, SDL_Color{150, 155, 160, 255});
+    drawStr(f, tip, tx + 7, ty + (h - TTF_FontHeight(fontList[f])) / 2, SDL_Color{35, 38, 41, 255});
+}
+
+static void findBarClick(int k, int x) {
+    switch (k) {
+        case FB_FIND: fieldClick(1, x); break;
+        case FB_REPL: fieldClick(2, x); break;
+        case FB_PREV: findStep(-1); break;
+        case FB_NEXT: findStep(1); break;
+        case FB_CASE: findCase = !findCase; break;
+        case FB_WORD: findWord = !findWord; break;
+        case FB_ONE: replaceOne(); break;
+        case FB_ALL: replaceAll(); break;
+        case FB_CLOSE: closeFind(); break;
+    }
+    updateTitle();
+}
+
 static void drawStatus() {
     int y = winH - SB_H;
     fillRect(0, y, winW, SB_H, SDL_Color{43, 47, 54, 255});
@@ -2043,6 +2433,9 @@ static void drawHelp() {
         "Ctrl+Enter\tNew body paragraph after this block",
         "Tab\tNext column in a table",
         "Backspace on a box end\tRemove the end marker",
+        "Ctrl+F, Ctrl+H\tFind, find and replace",
+        "F3, Shift+F3\tNext, previous match",
+        "Enter / Ctrl+Enter in Replace\tReplace this match / replace all",
         "Ctrl+R\tRenumber figures, listings and tables",
         "F9\tShow or hide the document map",
         "Ctrl+Plus / Minus / wheel\tZoom",
@@ -2088,12 +2481,12 @@ static std::vector<MapEntry> mapEntries() {
     }
     return v;
 }
-static int mapViewH() { return winH - SB_H - tbH - MAP_HEAD; }
+static int mapViewH() { return winH - botH() - tbH - MAP_HEAD; }
 static void clampMapScroll(int n) {
     mapScroll = std::max(0, std::min(mapScroll, n * MAP_ROW - mapViewH() + 8));
 }
 static int mapIndexAt(int x, int y, int n) {
-    if (!mapOn || x >= MAP_W || y < tbH + MAP_HEAD || y >= winH - SB_H) return -1;
+    if (!mapOn || x >= MAP_W || y < tbH + MAP_HEAD || y >= winH - botH()) return -1;
     int i = (y - tbH - MAP_HEAD + mapScroll) / MAP_ROW;
     return i < n ? i : -1;
 }
@@ -2101,7 +2494,7 @@ static int mapIndexAt(int x, int y, int n) {
 static void drawMap() {
     if (!mapOn) return;
     std::vector<MapEntry> E = mapEntries();
-    int top = tbH, bottom = winH - SB_H;
+    int top = tbH, bottom = winH - botH();
     fillRect(0, top, MAP_W, bottom - top, SDL_Color{246, 247, 248, 255});
     fillRect(MAP_W - 1, top, 1, bottom - top, SDL_Color{200, 204, 209, 255});
     int fb = uiFont(2), f = uiFont(), fs = getFont(SANS, 0, 12);
@@ -2162,10 +2555,12 @@ static void render() {
         }
     }
     drawToolbar();
+    drawFindBar();
     drawStatus();
     if (showHelp) drawHelp();
     drawComboList();
     drawTooltip();
+    drawFindTip();
     SDL_RenderPresent(ren);
 }
 
@@ -2250,11 +2645,18 @@ static void handleKey(const SDL_Keysym& ks) {
         return;
     }
     if (showHelp && (k == SDLK_ESCAPE || k == SDLK_F1)) { showHelp = false; return; }
+    if (findOn && findFocus && fieldKey(k, ctrl, shift)) { updateTitle(); return; }
+    if (k == SDLK_F3) {
+        if (findNeedle().empty()) openFind(1); else findStep(shift ? -1 : 1);
+        return;
+    }
 
     bool moved = false, vertical = false;
     if (ctrl) {
         switch (k) {
             case SDLK_n: runCommand(CMD_NEW); return;
+            case SDLK_f: openFind(1); return;
+            case SDLK_h: openFind(2); return;
             case SDLK_o: runCommand(CMD_OPEN); return;
             case SDLK_s: runCommand(shift ? CMD_SAVEAS : CMD_SAVE); return;
             case SDLK_q: if (confirmDiscard()) running = false; return;
@@ -2319,7 +2721,7 @@ static void handleKey(const SDL_Keysym& ks) {
             int cy = toScreenY(L.top + L.lines[lineOf(cur.b, cur.i)].y) + L.lineH / 2;
             int d = (k == SDLK_PAGEUP ? -1 : 1) * (viewH() - 40);
             scrollY += d; clampScroll();
-            cur = hitTest(ax, std::max(tbH + 2, std::min(winH - SB_H - 2, cy)));
+            cur = hitTest(ax, std::max(tbH + 2, std::min(winH - botH() - 2, cy)));
             stickyX = ax;
             moved = vertical = true; break;
         }
@@ -2334,7 +2736,7 @@ static void handleKey(const SDL_Keysym& ks) {
             else if (t == B_LISTING) typeText(U"    ");
             break;
         }
-        case SDLK_ESCAPE: anc = cur; showHelp = false; break;
+        case SDLK_ESCAPE: if (findOn) closeFind(); else anc = cur; showHelp = false; break;
         case SDLK_F1: showHelp = !showHelp; break;
         case SDLK_F9: runCommand(CMD_MAP); return;
         default: return;
@@ -2350,14 +2752,44 @@ static void handleKey(const SDL_Keysym& ks) {
     ensureVisible();
 }
 
+// I-beam over the page (where a click places the caret), arrow everywhere else.
+static void updateMouseCursor() {
+    static SDL_Cursor *arrow = nullptr, *beam = nullptr, *shown = nullptr;
+    if (!arrow) { arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW); beam = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM); }
+    int mx, my;
+    SDL_GetMouseState(&mx, &my);
+    bool overText = false;
+    if (dragging) overText = true;
+    else if (!showHelp && !sbDrag && my >= tbH && my < winH - botH() && !(mapOn && mx < MAP_W) && mx < winW - SCROLL_W) {
+        int pageL = colX - sp(36), pageR = colX + colW + sp(36);
+        overText = mx >= pageL && mx < pageR && my >= toScreenY(0) && my < toScreenY(docH);
+        if (comboOpen) {
+            SDL_Point p{mx, my};
+            for (int k = 0; k < NSTYLES && overText; k++) { SDL_Rect r = comboItemRect(k); if (SDL_PointInRect(&p, &r)) overText = false; }
+        }
+    }
+    int fh = findBarHit(mx, my);
+    if (fh == FB_FIND || fh == FB_REPL) overText = true;
+    SDL_Cursor* want = overText ? beam : arrow;
+    if (want && want != shown) { SDL_SetCursor(want); shown = want; }
+}
+
+static void handleEventInner(const SDL_Event& e);
 static void handleEvent(const SDL_Event& e) {
+    handleEventInner(e);
+    if (e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP ||
+        e.type == SDL_MOUSEWHEEL || e.type == SDL_WINDOWEVENT || e.type == SDL_KEYDOWN)
+        updateMouseCursor();
+}
+
+static void handleEventInner(const SDL_Event& e) {
     switch (e.type) {
         case SDL_QUIT:
             if (confirmDiscard()) running = false;
             break;
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) layoutDirty = true;
-            if (e.window.event == SDL_WINDOWEVENT_LEAVE) { hoverBtn = -1; mapHover = -1; }
+            if (e.window.event == SDL_WINDOWEVENT_LEAVE) { hoverBtn = -1; mapHover = -1; findHover = -1; }
             break;
         case SDL_MOUSEWHEEL:
             if (SDL_GetModState() & KMOD_CTRL) setZoom(e.wheel.y > 0 ? zoom * 1.1f : zoom / 1.1f);
@@ -2388,7 +2820,9 @@ static void handleEvent(const SDL_Event& e) {
                 }
                 break;
             }
-            if (e.button.y >= winH - SB_H) break;
+            if (int k = findBarHit(e.button.x, e.button.y); k >= 0) { findBarClick(k, e.button.x); break; }
+            if (e.button.y >= winH - botH()) break;
+            findFocus = 0;
             if (mapOn && e.button.x < MAP_W) {
                 std::vector<MapEntry> E = mapEntries();
                 int i = mapIndexAt(e.button.x, e.button.y, (int)E.size());
@@ -2436,14 +2870,18 @@ static void handleEvent(const SDL_Event& e) {
                 if (comboOpen)
                     for (int k = 0; k < NSTYLES; k++) { SDL_Rect r = comboItemRect(k); if (SDL_PointInRect(&p, &r)) comboHover = k; }
             }
+            {
+                int fh = dragging || sbDrag ? -1 : findBarHit(e.motion.x, e.motion.y);
+                if (fh != findHover) { findHover = fh; findHoverSince = SDL_GetTicks(); }
+            }
             mapHover = dragging || sbDrag ? -1 : mapIndexAt(e.motion.x, e.motion.y, (int)mapEntries().size());
-            sbHover = e.motion.x >= winW - SCROLL_W && e.motion.y >= tbH && e.motion.y < winH - SB_H;
+            sbHover = e.motion.x >= winW - SCROLL_W && e.motion.y >= tbH && e.motion.y < winH - botH();
             if (sbDrag) { sbScrollToThumbY(e.motion.y - sbDragOff); break; }
             if (dragging) {
                 if (layoutDirty) layoutAll();
                 int y = e.motion.y;
                 if (y < tbH) { scrollY -= sp(20); clampScroll(); y = tbH + 1; }
-                if (y > winH - SB_H) { scrollY += sp(20); clampScroll(); y = winH - SB_H - 1; }
+                if (y > winH - botH()) { scrollY += sp(20); clampScroll(); y = winH - botH() - 1; }
                 cur = hitTest(e.motion.x, y);
             }
             break;
@@ -2453,6 +2891,7 @@ static void handleEvent(const SDL_Event& e) {
             if (promptOn) { promptText += e.text.text; break; }
             if (showHelp) break;
             if (SDL_GetModState() & (KMOD_CTRL | KMOD_GUI)) break;
+            if (findOn && findFocus) { fieldInsert(fromUtf8Loose(e.text.text)); break; }
             if (layoutDirty) layoutAll();
             typeText(fromUtf8Loose(e.text.text));
             stickyX = -1;
@@ -2527,7 +2966,7 @@ int main(int argc, char** argv) {
 
     while (running) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, hoverBtn >= 0 && !tipHidden ? 100 : 1000)) {
+        if (SDL_WaitEventTimeout(&e, (hoverBtn >= 0 && !tipHidden) || findHover >= 0 ? 100 : 1000)) {
             handleEvent(e);
             while (running && SDL_PollEvent(&e)) handleEvent(e);
         }
